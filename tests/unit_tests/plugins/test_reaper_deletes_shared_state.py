@@ -70,7 +70,7 @@ def test_reaping_an_incomplete_job_deletes_its_shared_field(
 ) -> None:
     """The reaper is an emit path, so it owes the same deletion as the rest."""
     builder = builder_cls(service, with_payload(config), identifier="jb-1")
-    sync = MagicMock()
+    sync = MagicMock(sync_failed=False)
     sync.try_claim_emit.return_value = True
     builder._sync = sync
     group = builder.job_groups[0]

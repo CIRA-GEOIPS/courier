@@ -298,6 +298,7 @@ class Service:
         on_subscribed: Callable[[], None] | None = None,
         *,
         subscriber: str | None = None,
+        abort_pending: Callable[[], bool] | None = None,
     ) -> Generator[tuple[str, Any], None, None]:
         """Yield messages from a message broker queue.
 
@@ -323,6 +324,9 @@ class Service:
             Identifier of the job builder consuming the file-found exchange.
             **Required** on that path: it names the durable queue
             ``FilesFound-<subscriber>``.  Ignored for direct queues.
+        abort_pending : Callable[[], bool] or None, optional
+            When True, return the pending message to the broker
+            without acknowledging it or spending a retry.
 
         Yields
         ------
@@ -391,6 +395,7 @@ class Service:
                 },
                 effective_stop,
                 on_subscribed,
+                abort_pending=abort_pending,
             )
         direct_name = self._broker_manager.add_queue(
             queue,
@@ -406,15 +411,17 @@ class Service:
             },
             effective_stop,
             on_subscribed,
+            abort_pending=abort_pending,
         )
 
-    def _consume(
+    def _consume(  # noqa: PLR0913, PLR0917
         self,
         declare: Callable[[Any], Any],
         queue_name: str,
         span_attributes: dict[str, str],
         stop_event: threading.Event,
         on_subscribed: Callable[[], None] | None,
+        abort_pending: Callable[[], bool] | None = None,
     ) -> Generator[tuple[str, Any], None, None]:
         """Open a connection, declare the topology, and relay its messages.
 
@@ -463,6 +470,7 @@ class Service:
                 stop_event,
                 queue_name,
                 span_attributes,
+                abort_pending=abort_pending,
             )
 
     def _relay(  # noqa: PLR0913, PLR0917 (one consumer's declared topology)
@@ -473,6 +481,7 @@ class Service:
         stop_event: threading.Event,
         queue_name: str,
         span_attributes: dict[str, str],
+        abort_pending: Callable[[], bool] | None = None,
     ) -> Generator[tuple[str, Any], None, None]:
         """Yield decoded messages, acknowledging each once the caller returns.
 
@@ -537,6 +546,20 @@ class Service:
                     attributes=span_attributes,
                 ):
                     yield body, parent_ctx
+                    if abort_pending is not None and abort_pending():
+                        self._logger.warning(
+                            "Aborting pending message from %r; "
+                            "returning it to the queue",
+                            queue_name,
+                        )
+                        try:
+                            reject()
+                        except Exception:
+                            self._logger.exception(
+                                "Failed to reject pending message from %r",
+                                queue_name,
+                            )
+                        return
                     ack()
             except GeneratorExit:
                 if stop_event.is_set():

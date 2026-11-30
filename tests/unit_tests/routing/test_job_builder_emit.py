@@ -83,7 +83,7 @@ def test_emit_with_empty_targets_drops_and_logs(mock_service: MagicMock) -> None
 def test_per_target_claim_key_format(mock_service: MagicMock) -> None:
     """Emit claim keys include both the job id AND the target."""
     builder = _make_builder(mock_service, ["a", "b"])
-    sync = MagicMock()
+    sync = MagicMock(sync_failed=False)
     sync.try_claim_emit.return_value = True
     builder._sync = sync
     builder.emit(_job())
@@ -94,7 +94,7 @@ def test_per_target_claim_key_format(mock_service: MagicMock) -> None:
 def test_claim_rejection_skips_publish(mock_service: MagicMock) -> None:
     """A target whose claim is rejected is not republished."""
     builder = _make_builder(mock_service, ["a", "b"])
-    sync = MagicMock()
+    sync = MagicMock(sync_failed=False)
     sync.try_claim_emit.side_effect = [False, True]  # first target already claimed
     builder._sync = sync
     builder.emit(_job())
@@ -107,7 +107,7 @@ def test_claim_rejection_skips_publish(mock_service: MagicMock) -> None:
 def test_fatal_error_releases_claim(mock_service: MagicMock) -> None:
     """A fatal broker error releases the per-target claim."""
     builder = _make_builder(mock_service, ["a"])
-    sync = MagicMock()
+    sync = MagicMock(sync_failed=False)
     sync.try_claim_emit.return_value = True
     builder._sync = sync
     mock_service.emit.side_effect = FatalBrokerError("boom")
@@ -123,7 +123,7 @@ def test_transient_error_does_not_release_claim(mock_service: MagicMock) -> None
     transient would defeat that guarantee.
     """
     builder = _make_builder(mock_service, ["a"])
-    sync = MagicMock()
+    sync = MagicMock(sync_failed=False)
     sync.try_claim_emit.return_value = True
     builder._sync = sync
     mock_service.emit.side_effect = TransientBrokerError("flaky")

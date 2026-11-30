@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 import redis
 import redis.client
 
-from courier.errors import StateSyncConnectionError
+from courier.errors import StateSyncConnectionError, StateSyncError
 from courier.metrics import (
     STATE_SYNC_APPLIES,
     STATE_SYNC_EMIT_CLAIMS,
@@ -150,6 +150,8 @@ class JobBuilderStateSync:
         self._applies = STATE_SYNC_APPLIES
         self._claims = STATE_SYNC_EMIT_CLAIMS
         self._errors = STATE_SYNC_ERRORS
+        self._sync_failed = threading.Event()
+        self._on_failure: Callable[[], None] | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -217,12 +219,13 @@ class JobBuilderStateSync:
         group_locks : dict[str, threading.Lock]
             Per-group locks keyed by ``JobGroup.name``.
         """
+        self._stop_event.clear()
+        self._sync_failed.clear()
         self._job_groups = job_groups
         self._group_locks = group_locks
         self.load_remote_state()
         pubsub = self._require_pubsub()
         pubsub.subscribe(self._channel)
-        self._stop_event.clear()
         self._subscriber_thread = threading.Thread(
             target=self._subscriber_loop,
             name=f"{self._builder_name}-state-sync",
@@ -295,7 +298,11 @@ class JobBuilderStateSync:
                 builder_name=self._builder_name,
                 operation="push_update",
             ).inc()
-            self._logger.warning(f"Failed to push job update for {job_id!r}: {exc}")
+            error_message = f"Failed to push job update for {job_id!r}"
+            self._logger.warning(f"{error_message}: {exc}")
+            if self._config.kill_switch:
+                self._signal_failure()
+                raise StateSyncError(error_message) from exc
 
     def _merge_into_redis(
         self,
@@ -322,6 +329,8 @@ class JobBuilderStateSync:
             try:
                 script(keys=[self._hash_key(group_name)], args=[job_id, str(job)])
             except redis.RedisError:
+                if self._config.kill_switch:
+                    raise
                 # Scripting can fail at execution as well as at registration:
                 # disabled on the server, or an in-process fake with no Lua
                 # runtime. The fallback lasts for the life of this instance.
@@ -359,6 +368,8 @@ class JobBuilderStateSync:
         try:
             self._script = client.register_script(_UNION_JOB_LUA)
         except Exception:  # any failure to register means fall back
+            if self._config.kill_switch:
+                raise
             self._scripting_unavailable = True
             self._logger.warning(
                 "Redis scripting is unavailable; job updates fall back to a "
@@ -392,9 +403,14 @@ class JobBuilderStateSync:
                 builder_name=self._builder_name,
                 operation="push_deletion",
             ).inc()
+            error_message = f"Failed to push job deletion for {job_id!r}"
             self._logger.warning(
-                f"Failed to push job deletion for {job_id!r}: {exc}",
+                f"{error_message}: {exc}",
             )
+
+            if self._config.kill_switch:
+                self._signal_failure()
+                raise StateSyncError(error_message) from exc
 
     def try_claim_emit(self, job_id: str, ttl: float) -> bool:
         """Atomically claim the right to emit a job via Redis SET NX.
@@ -436,8 +452,16 @@ class JobBuilderStateSync:
                 builder_name=self._builder_name,
                 operation="claim_emit",
             ).inc()
+
+            error_message = f"Redis error claiming emit for {job_id!r}"
+
+            if self._config.kill_switch:
+                self._logger.exception(f"{error_message}")
+                self._signal_failure()
+                raise StateSyncError(error_message) from exc
+
             self._logger.warning(
-                f"Redis error claiming emit for {job_id!r}: {exc}. "
+                f"{error_message}: {exc}. "
                 "Proceeding with emit (fail-open) to avoid silent job loss.",
             )
             return True
@@ -467,9 +491,12 @@ class JobBuilderStateSync:
                 builder_name=self._builder_name,
                 operation="release_claim",
             ).inc()
+            error_message = f"Redis error releasing emit claim for {job_id!r}"
             self._logger.warning(
-                f"Redis error releasing emit claim for {job_id!r}: {exc}",
+                f"{error_message}: {exc}",
             )
+            if self._config.kill_switch:
+                self._signal_failure()
 
     # ------------------------------------------------------------------
     # State loading
@@ -528,9 +555,14 @@ class JobBuilderStateSync:
                 builder_name=self._builder_name,
                 operation="load_state",
             ).inc()
+            error_message = f"Failed to load remote state for group {job_group.name!r}"
             self._logger.warning(
-                f"Failed to load remote state for group {job_group.name!r}: {exc}",
+                f"{error_message}: {exc}",
             )
+            if self._config.kill_switch:
+                self._signal_failure()
+                raise StateSyncError(error_message) from exc
+
             return
         lock = self._group_locks.get(job_group.name)
         with lock if lock is not None else contextlib.nullcontext():
@@ -594,10 +626,18 @@ class JobBuilderStateSync:
                     operation="subscribe",
                 ).inc()
                 self._logger.warning(f"Pub/sub receive error: {exc}")
+                if self._config.kill_switch:
+                    self._signal_failure()
+                    break
                 continue
             if message is None:
                 continue
-            self._handle_message(message)
+            try:
+                self._handle_message(message)
+            except StateSyncError:
+                self._logger.exception("Fatal state synchronization failure")
+                self._signal_failure()
+                break
         self._logger.debug("Subscriber loop exited")
 
     def _handle_message(self, message: dict[str, Any]) -> None:
@@ -667,9 +707,12 @@ class JobBuilderStateSync:
                 builder_name=self._builder_name,
                 operation="fetch_merge",
             ).inc()
+            error_message = f"Failed to fetch updated job {job_id!r}"
             self._logger.warning(
-                f"Failed to fetch updated job {job_id!r}: {exc}",
+                f"{error_message}: {exc}",
             )
+            if self._config.kill_switch:
+                raise StateSyncError(error_message) from exc
             return
         if job_json is None:
             return
@@ -694,3 +737,24 @@ class JobBuilderStateSync:
         """Redis key used to claim exclusive emit rights for a job."""
         p = self._config.channel_prefix
         return f"{p}:{self._namespace}:{self._builder_name}:{job_id}:claimed"
+
+    # ------------------------------------------------------------------
+    # Failure helpers
+    # ------------------------------------------------------------------
+
+    @property
+    def sync_failed(self) -> bool:
+        """Return whether state synchronization has failed."""
+        return self._sync_failed.is_set()
+
+    def set_failure_callback(self, callback: Callable[[], None]) -> None:
+        """Register a callback for fatal synchronization failures."""
+        self._on_failure = callback
+
+    def _signal_failure(self) -> None:
+        """Notify the parent job builder of a sync failure."""
+        self._sync_failed.set()
+        self._stop_event.set()
+
+        if self._on_failure is not None:
+            self._on_failure()

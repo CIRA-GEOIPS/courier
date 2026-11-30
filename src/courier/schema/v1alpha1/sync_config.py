@@ -67,6 +67,10 @@ class RedisStateSyncConfig(FrozenModel):
         "courier",
         description="Key prefix for multi-tenant Redis isolation.",
     )
+    kill_switch: bool = Field(
+        default=False,
+        description="Suspend processing when Redis state sync fails.",
+    )
 
     @field_validator("host", "channel_prefix")
     @classmethod
