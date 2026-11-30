@@ -146,7 +146,7 @@ def get_field_metadata(model: type[BaseModel]) -> list[dict[str, Any]]:
         elif extra["hidden"]:
             raise ValueError(
                 f"Required field {field_name} is hidden, "
-                "and therefore cannot be set, making it invalid.",
+                "and therefore cannot be set manually.",
             )
 
         annotation = field_info.annotation
