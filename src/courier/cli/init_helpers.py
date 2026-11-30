@@ -143,7 +143,7 @@ def get_field_metadata(model: type[BaseModel]) -> list[dict[str, Any]]:
                     call_default_factory=True,
                     validated_data={},
                 )
-        elif extra.get("hidden"):
+        elif extra["hidden"]:
             raise ValueError(
                 f"Required field {field_name} is hidden, "
                 "and therefore cannot be set, making it invalid.",
