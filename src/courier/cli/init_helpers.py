@@ -118,18 +118,35 @@ def get_field_metadata(model: type[BaseModel]) -> list[dict[str, Any]]:
     """
     fields: list[dict[str, Any]] = []
 
+    schema_properties = model.model_json_schema().get("properties", {})
+
     for field_name, field_info in model.model_fields.items():
         required = field_info.is_required()
         default: Any = ...
+
+        extra = {} or field_info.json_schema_extra
+        extra["hidden"] = schema_properties.get(field_name, {}).get("hidden", False)
+
         if not required:
             # ``field_info.default`` is PydanticUndefined for a factory default,
             # which the prompt once offered and wrote into the config as the
             # literal string "PydanticUndefined"; ask pydantic to resolve it.
             # ``validated_data`` is the field *values* a factory taking data
             # receives -- none exist before prompting, so pass an empty dict.
-            default = field_info.get_default(
-                call_default_factory=True,
-                validated_data={},
+            if extra["hidden"]:
+                if field_info.default_factory is None:
+                    default = field_info.get_default(
+                        call_default_factory=False,
+                    )
+            else:
+                default = field_info.get_default(
+                    call_default_factory=True,
+                    validated_data={},
+                )
+        elif extra["hidden"]:
+            raise ValueError(
+                f"Required field {field_name} is hidden, "
+                "and therefore cannot be set manually.",
             )
 
         annotation = field_info.annotation
@@ -142,9 +159,7 @@ def get_field_metadata(model: type[BaseModel]) -> list[dict[str, Any]]:
         else:
             type_hint = "any"
 
-        description = ""
-        if field_info.description:
-            description = str(field_info.description)
+        description = str(field_info.description) if field_info.description else ""
 
         fields.append(
             {
@@ -153,6 +168,7 @@ def get_field_metadata(model: type[BaseModel]) -> list[dict[str, Any]]:
                 "default": default,
                 "description": description,
                 "required": required,
+                "extra": extra,
             },
         )
 
