@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import socket
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -96,9 +97,12 @@ class SlurmSubmission(ExecutionPayload):
 
     ``reads_script_at_run``: the Slurm job reads :attr:`file` when it starts
     (``--wrap``), so it must outlive the ``sbatch`` call.
+    ``has_prerequisites``: the job's payload directory contains materialized
+    prerequisites that must also outlive submission.
     """
 
     reads_script_at_run: bool = False
+    has_prerequisites: bool = False
 
 
 class _SlurmJobId(NamedTuple):
@@ -434,25 +438,33 @@ class SlurmDispatcher(Dispatcher):
             A :class:`SlurmSubmission`: the ``sbatch`` command and the script.
         """
         self._output_dir.mkdir(parents=True, exist_ok=True)
-        script_path, context = self._materialize_script(
-            job,
-            payload,
-            directory=self._output_dir,
-            prefix=f"{slugify_for_filename(job.identifier)}-",
+        payload_dir = Path(
+            tempfile.mkdtemp(
+                prefix=f"{slugify_for_filename(job.identifier)}", dir=self._output_dir,
+            ),
         )
         try:
+            self._materialize_prerequisite_files(payload, payload_dir)
+            has_prerequisites = any(payload_dir.iterdir())
+            script_path, context = self._materialize_script(
+                job,
+                payload,
+                directory=payload_dir,
+                prefix=f"{slugify_for_filename(job.identifier)}-",
+            )
             command = [
                 *self._build_sbatch_args(job),
                 *self._job_arguments(job, payload, script_path, context),
             ]
         except BaseException:
-            if script_path is not None:
-                self._discard_script(script_path)
+            self._discard_payload_dir(payload_dir)
             raise
         self._logger.debug(f"Generated slurm command: {command}")
         return SlurmSubmission(
             command=command,
+            payload_dir=payload_dir,
             file=script_path,
+            has_prerequisites=has_prerequisites,
             reads_script_at_run=(
                 script_path is not None and not self._submits_batch_script(job, payload)
             ),
@@ -468,19 +480,23 @@ class SlurmDispatcher(Dispatcher):
     ) -> list[ExecutionLog]:
         """Submit the job to Slurm and, in wait mode, wait for it to finish.
 
-        A script the job reads when it starts is kept from submission on and
-        released only once no job can read it any more.
+        Files needed at runtime are kept until the job can no longer read them.
+        In no-wait mode Slurm releases prerequisite directories via a dependent
+        cleanup job, independently of this process.
         """
-        reads_script = self._reads_script(env)
+        has_prerequisites = isinstance(env, SlurmSubmission) and env.has_prerequisites
+        needs_payload = self._reads_script(env) or has_prerequisites
         with self._slot_semaphore:
-            env.keep_file = env.keep_file or reads_script
+            env.keep_file = env.keep_file or needs_payload
             submission = self._submit(job, env.command)
             if submission.job is None:
-                if reads_script:
+                if needs_payload:
                     self._release_rejected_script(job, env, submission)
                 return [self._rejection_log(job, submission)]
             self._count_submission("submitted")
             if not self.config.wait_for_completion:
+                if has_prerequisites and env.payload_dir is not None:
+                    self._schedule_payload_cleanup(env.payload_dir, submission.job)
                 return [self._submitted_log(job, submission.job.job_id)]
             return [self._await_job(job, payload, env, submission.job)]
 
@@ -529,15 +545,65 @@ class SlurmDispatcher(Dispatcher):
         env: ExecutionPayload,
         submission: _Submission,
     ) -> None:
-        """Release the script unless a job may have been queued after all."""
+        """Release the payload unless a job may have been queued after all."""
         if submission.return_code > 0:
             env.keep_file = False
             return
         self._logger.warning(
             f"The outcome of submitting job {job.identifier!r} is unknown; a "
-            f"queued Slurm job may still read {env.file}, so it is left in place",
+            f"queued Slurm job may still read files in {env.payload_dir}; "
+            "remove retained files only after confirming no job can use them",
             extra={"correlation_id": job.correlation_id},
         )
+
+    def _schedule_payload_cleanup(
+        self,
+        directory: Path,
+        slurm_job: _SlurmJobId,
+    ) -> None:
+        """Submit cleanup after termination, even if Courier has exited.
+
+        If cleanup cannot be submitted or fails to execute, the operator must
+        remove the logged directory after confirming the job cannot run again.
+        A completed job must not be manually requeued after its files are gone.
+        """
+        log_pattern = str(self._output_dir).replace("%", "%%")
+        command = [
+            "sbatch",
+            "--parsable",
+            f"--dependency=afterany:{slurm_job.job_id}",
+            f"--job-name=courier-cleanup-{slurm_job.job_id}",
+            "--ntasks=1",
+            "--time=00:05:00",
+            f"--output={log_pattern}/courier-cleanup-%j.out",
+            f"--error={log_pattern}/courier-cleanup-%j.err",
+        ]
+        if slurm_job.cluster:
+            command.append(f"--clusters={slurm_job.cluster}")
+        for flag, value in (
+            ("--partition", self.config.partition),
+            ("--account", self.config.account),
+            ("--qos", self.config.qos),
+        ):
+            if value:
+                command.append(f"{flag}={value}")
+        command.extend(["--wrap", shlex.join(["rm", "-rf", "--", str(directory)])])
+        result = execute_shell_script(command, self.config.submission_timeout_seconds)
+        cleanup_job = (
+            _parse_sbatch_job_id(result.stdout) if result.return_code == 0 else None
+        )
+        if cleanup_job is None:
+            self._logger.warning(
+                f"Could not confirm cleanup for Slurm job {slurm_job}: "
+                f"{result.stderr.strip()}; remove {directory} only after "
+                "confirming the payload job has ended and will not be requeued",
+            )
+        else:
+            self._logger.info(
+                f"Slurm cleanup job {cleanup_job} will remove {directory} after "
+                f"{slurm_job} terminates; if cleanup fails, remove it manually "
+                "after confirming the payload will not run again",
+            )
 
     def _rejection_log(self, job: Job, submission: _Submission) -> ExecutionLog:
         """Count a rejected submission and build its execution log."""
@@ -599,7 +665,10 @@ class SlurmDispatcher(Dispatcher):
         self._log_job_output(job, stdout, stderr)
         if record.state not in _TERMINAL_STATES:
             return self._unfinished_log(env, slurm_job_id, record, stdout, stderr)
-        if record.state not in _REQUEUEABLE_STATES and self._reads_script(env):
+        if record.state not in _REQUEUEABLE_STATES and (
+            self._reads_script(env)
+            or (isinstance(env, SlurmSubmission) and env.has_prerequisites)
+        ):
             env.keep_file = False
         return_code = 0 if record.state == "COMPLETED" else (record.exit_code or -1)
         self._record_payload_outcome(
@@ -640,6 +709,8 @@ class SlurmDispatcher(Dispatcher):
         )
         if env.keep_file and env.file is not None:
             note = f"{note}, so its script {env.file} is left in place"
+        if env.keep_file and env.payload_dir is not None:
+            note = f"{note}; retained payload directory: {env.payload_dir}"
         return ExecutionLog(
             return_code=-1,
             stdout=stdout,

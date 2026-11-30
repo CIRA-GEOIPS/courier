@@ -69,7 +69,7 @@ if TYPE_CHECKING:
 #: Top-level template names only a dispatcher can supply.  Pass one defers
 #: exactly these; a template may use them only as bare values.
 DISPATCHER_CONTEXT_NAMES: frozenset[str] = frozenset(
-    {"dispatcher", "script_path", "hostname", "output_dir"},
+    {"dispatcher", "script_path", "hostname", "output_dir", "payload_dir"},
 )
 
 _PARALLEL_REMOVED = (
@@ -199,6 +199,7 @@ class PayloadConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     file: Path | None = None
+    prerequisite_files: list[Path] = Field(default_factory=list)
     script: str | None = None
     #: Executables the dispatcher probes for on its own host before it runs a
     #: job (a success is cached); a missing one parks the job as unexecutable.
@@ -235,6 +236,23 @@ class PayloadConfig(BaseModel):
             raise ValueError(f"File does not exist: {value}")
         return value
 
+    @field_validator("prerequisite_files")
+    @classmethod
+    def validate_prerequisite_files(
+        cls,
+        value: list[Path],
+        info: ValidationInfo,
+    ) -> list[Path]:
+        """Require all prerequisite files to exist, except hydrating a job spec."""
+        if (info.context or {}).get("hydrating"):
+            return value
+
+        for path in value:
+            if path is not None and not path.exists():
+                raise ValueError(f"Prerequisite file does not exist: {path}")
+
+        return value
+
     @model_validator(mode="after")
     def validate_payload_source(self) -> Self:
         """Require a template file, an inline script, or a binary."""
@@ -260,7 +278,9 @@ _MARKER_START = "\x00" + _DEFER_PREFIX
 _NONCE_RE = re.compile(r"[0-9a-f]+")
 
 #: Dispatcher-only names whose values are strings, so no path step follows.
-_STRING_VALUED_NAMES = frozenset({"script_path", "hostname", "output_dir"})
+_STRING_VALUED_NAMES = frozenset(
+    {"script_path", "hostname", "output_dir", "payload_dir"},
+)
 
 #: How a dispatcher-only name may be written; ends every template-check error.
 _BARE_VALUES_ONLY = (

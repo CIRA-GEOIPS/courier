@@ -324,6 +324,7 @@ ignoreWords:
   - autobuild
   - dedup
   - dedups
+  - afterany
   # Container image namespaces in the tutorials
   - dgshanee
   - jaegertracing
