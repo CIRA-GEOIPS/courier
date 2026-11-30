@@ -9,6 +9,7 @@ from courier.cli.init_helpers import (
     _module_config_model,
     find_config_model,
     get_field_metadata,
+    get_nested_model,
     get_plugin_description,
 )
 from courier.interfaces.payloads import Payload, PayloadConfig
@@ -179,3 +180,25 @@ class TestGetPluginDescription:
         desc = get_plugin_description(FileSystemPoller)
         # Should end with period or be one line
         assert "." in desc or "\n" not in desc
+
+
+class TestGetNestedModel:
+    """Tests for get_nested_model()."""
+
+    class _Nest(BaseModel):
+        class _InnerNest(BaseModel):
+            hey: str
+
+        nest_test: _InnerNest
+
+    def test_a_model_is_returned_as_is(self):
+        assert get_nested_model(self._Nest) is self._Nest
+
+    def test_an_optional_model_is_unwrapped(self):
+        assert get_nested_model(self._Nest | None) is self._Nest
+
+    def test_a_scalar_is_not_a_model(self):
+        assert get_nested_model(str) is None
+
+    def test_a_list_of_models_is_not_a_model(self):
+        assert get_nested_model(list[self._Nest]) is None
