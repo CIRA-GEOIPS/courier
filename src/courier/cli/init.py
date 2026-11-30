@@ -330,7 +330,7 @@ def _prompt_list_items(
             type_hint = (
                 item_type.__name__
                 if isinstance(item_type, type)
-                else str(item_type).replace("typing.", "")
+                else str(item_type).replace("typing.", "").lower()
             )
             item = _coerce_value(answer, type_hint)
             item = _coerce_value(answer, type_hint)
