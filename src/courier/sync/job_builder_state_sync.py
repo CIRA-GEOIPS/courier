@@ -748,7 +748,7 @@ class JobBuilderStateSync:
         return self._sync_failed.is_set()
 
     def set_failure_callback(self, callback: Callable[[], None]) -> None:
-        """Reguster a callback for fatal synchronization failures."""
+        """Register a callback for fatal synchronization failures."""
         self._on_failure = callback
 
     def _signal_failure(self) -> None:
