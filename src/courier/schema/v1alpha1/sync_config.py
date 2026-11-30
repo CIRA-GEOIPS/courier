@@ -68,7 +68,7 @@ class RedisStateSyncConfig(FrozenModel):
         description="Key prefix for multi-tenant Redis isolation.",
     )
     kill_switch: bool = Field(
-        default=True,
+        default=False,
         description="Suspend processing when Redis state sync fails.",
     )
 
