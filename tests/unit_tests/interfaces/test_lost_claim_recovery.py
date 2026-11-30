@@ -72,7 +72,7 @@ def _builder(service: MagicMock, *, peer_owns_claim: bool) -> JobBuilder:
         identifier="jb-1",
     )
     builder.job_groups = [_PairGroup()]
-    sync = MagicMock()
+    sync = MagicMock(sync_failed=False)
     sync.try_claim_emit.return_value = not peer_owns_claim
     builder._sync = sync
     return builder

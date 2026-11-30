@@ -61,7 +61,7 @@ def test_a_job_complete_in_the_hash_is_emitted_on_start(
     group = _StubGroup()
     builder.job_groups = [group]
 
-    sync = MagicMock()
+    sync = MagicMock(sync_failed=False)
     sync.try_claim_emit.return_value = True
 
     def _hydrate(job_groups: list[JobGroup], _locks: dict) -> None:

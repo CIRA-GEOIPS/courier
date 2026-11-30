@@ -24,7 +24,7 @@ import pytest
 from prometheus_client import REGISTRY
 
 from courier.constants import FILE_FOUND_EXCHANGE, PluginRunState
-from courier.errors import FatalBrokerError, TransientBrokerError
+from courier.errors import FatalBrokerError, StateSyncError, TransientBrokerError
 from courier.interfaces.job_builders import JobBuilder
 from courier.interfaces.payloads import Payload
 from courier.types.datum import Datum, FrozenDatum
@@ -613,7 +613,7 @@ class TestPayloadRenderFailure:
     ) -> None:
         """No claim is taken, so a peer is never locked out of the job."""
         builder = _builder(service)
-        builder._sync = MagicMock()
+        builder._sync = MagicMock(sync_failed=False)
         builder.payload = _failing_payload(ValueError("bad template"))
 
         builder.emit(Job("n", "job-1", {}), ["dp-a"])
@@ -668,7 +668,7 @@ class TestPayloadRenderFailure:
     def test_startup_hydration_survives(self, service: MagicMock) -> None:
         """A job already complete in shared state cannot fail ``start()``."""
         builder = _builder(service, identifier="jb-render-hydrate")
-        builder._sync = MagicMock()
+        builder._sync = MagicMock(sync_failed=False)
         builder.payload = _failing_payload(TypeError("boom"))
         group = builder.job_groups[0]
         group.add_file(_file("a"))
@@ -752,3 +752,59 @@ class TestPayloadRenderFailure:
         assert "/data/f0009.nc" in message
         assert "/data/f0010.nc" not in message
         assert len(message) < 2000  # noqa: PLR2004
+
+
+class TestStateSyncFailure:
+    """Verify fail-closed state synchronization behavior."""
+
+    def test_sync_failure_interrupts_processing(self, service: MagicMock) -> None:
+        builder = _builder(service)
+        builder._sync = MagicMock(sync_failed=True)
+
+        with pytest.raises(StateSyncError):
+            builder._raise_if_sync_failed()
+
+        assert builder._stop_event.is_set()
+
+    def test_healthy_sync_allows_processing(self, service: MagicMock) -> None:
+        builder = _builder(service)
+        builder._sync = MagicMock(sync_failed=False)
+
+        builder._raise_if_sync_failed()
+
+        assert not builder._stop_event.is_set()
+
+    def test_sync_failure_requests_shutdown(self, service: MagicMock) -> None:
+        builder = _builder(service)
+
+        builder._on_sync_failure()
+
+        assert builder._stop_event.is_set()
+
+    def test_sync_failure_reports_unhealthy(self, service: MagicMock) -> None:
+        builder = _builder(service)
+        builder._state = PluginRunState.RUNNING
+        builder._sync = MagicMock(sync_failed=False)
+
+        assert builder.is_healthy()
+
+        builder._sync.sync_failed = True
+
+        assert not builder.is_healthy()
+
+    def test_sync_failure_prevents_emission(self, service: MagicMock) -> None:
+        builder = _builder(service)
+        builder._sync = MagicMock(sync_failed=True)
+
+        with pytest.raises(StateSyncError):
+            builder.emit(Job("n", "job-1", {}))
+
+        service.emit.assert_not_called()
+
+    def test_no_sync_allows_processing(self, service: MagicMock) -> None:
+        builder = _builder(service)
+        builder._sync = None
+
+        builder._raise_if_sync_failed()
+
+        assert not builder._stop_event.is_set()
