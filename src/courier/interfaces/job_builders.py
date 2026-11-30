@@ -187,8 +187,10 @@ def _rendered_spec(payload: Payload, job: Job, builder: JobBuilder) -> PayloadSp
 class _EmitOutcome(enum.Enum):
     """What :meth:`JobBuilder._emit_job` did with a job."""
 
-    #: At least one target took the job.
+    #: Every target successfully received the job.
     PUBLISHED = "published"
+    #: Partial publication of a job
+    PARTIAL = "partial"
     #: Never publishable: no targets, or the payload failed to render.
     DROPPED = "dropped"
     #: Every target the builder claimed failed with a broker error.
@@ -521,7 +523,7 @@ class JobBuilder(ServicePlugin):
                     "job_id": job.identifier,
                 },
             )
-            return _EmitOutcome.PUBLISHED if succeeded else _EmitOutcome.FAILED
+            return _EmitOutcome.PARTIAL if succeeded else _EmitOutcome.FAILED
         if claimed == len(target_list):
             # Every target was a peer's. WARNING because the caller has to act
             # on it; at INFO it read like an ordinary dedup while the job's
@@ -537,7 +539,7 @@ class JobBuilder(ServicePlugin):
             f"Emitted job {job.identifier} to targets {list(succeeded)}",
             extra={"correlation_id": job.correlation_id},
         )
-        return _EmitOutcome.PUBLISHED
+        return _EmitOutcome.PARTIAL if claimed else _EmitOutcome.PUBLISHED
 
     def _render_message(self, job: Job, target_list: tuple[str, ...]) -> str | None:
         """Render the payload onto *job* (pass one) and serialize it.
@@ -802,7 +804,6 @@ class JobBuilder(ServicePlugin):
             self._push_updates(job_group.name, updates)
             # `ready` was already removed from the group under the same lock
             # that added the file, so these jobs are exclusively ours to emit.
-            self._push_deletions(job_group.name, [j.identifier for j in ready])
             targets = self._targets_for_group(job_group)
             for ready_job in ready:
                 self._logger.info(f"Job {ready_job.identifier} is ready; emitting")
@@ -829,19 +830,16 @@ class JobBuilder(ServicePlugin):
         Only a published job is traced as emitted; a dropped or unclaimed one
         is not counted as built, and one whose every publish failed still is.
         """
-        outcome = self._emit_job(job, targets)
+        outcome = self._emit_and_finalize(job_group, job, targets)
         span = get_current_span()
         attributes = {
             ATTR_JOB_ID: job.identifier,
             ATTR_CORRELATION_ID: job.correlation_id,
         }
         span.add_event("job.ready", attributes=attributes)
-        if outcome is _EmitOutcome.UNCLAIMED:
-            self._return_files_to_group(job_group, job)
+        if outcome in (_EmitOutcome.UNCLAIMED, _EmitOutcome.DROPPED):
             return
-        if outcome is _EmitOutcome.DROPPED:
-            return
-        if outcome is _EmitOutcome.PUBLISHED:
+        if outcome in (_EmitOutcome.PUBLISHED, _EmitOutcome.PARTIAL):
             span.add_event("job.emitted", attributes=attributes)
         self._jobs_built.labels(status="ready", **self._metric_labels).inc()
         self._files_per_job.labels(**self._metric_labels).observe(len(job.files))
@@ -967,19 +965,37 @@ class JobBuilder(ServicePlugin):
         with self._group_lock(job_group):
             self._raise_if_sync_failed()
             ready = self._claim_ready_jobs(job_group)
+
         if not ready:
             return []
-        self._push_deletions(job_group.name, [job.identifier for job in ready])
+
         targets = self._targets_for_group(job_group)
         emitted: list[Job] = []
+
         for job in ready:
             self._logger.info(f"Job {job.identifier} {reason}; emitting")
-            outcome = self._emit_job(job, targets)
-            if outcome is _EmitOutcome.PUBLISHED:
+
+            outcome = self._emit_and_finalize(job_group, job, targets)
+
+            if outcome in (_EmitOutcome.PUBLISHED, _EmitOutcome.PARTIAL):
                 emitted.append(job)
-            elif outcome is _EmitOutcome.UNCLAIMED:
-                self._return_files_to_group(job_group, job)
+
         return emitted
+
+    def _emit_and_finalize(
+        self,
+        job_group: JobGroup,
+        job: Job,
+        targets: tuple[str, ...],
+    ) -> _EmitOutcome:
+        """Emit a job before removing its durable recovery state."""
+        outcome = self._emit_job(job, targets)
+
+        if outcome in (_EmitOutcome.PUBLISHED, _EmitOutcome.DROPPED):
+            self._push_deletions(job_group.name, [job.identifier])
+        elif outcome is _EmitOutcome.UNCLAIMED:
+            self._return_files_to_group(job_group, job)
+        return outcome
 
     def _return_files_to_group(self, job_group: JobGroup, job: Job) -> None:
         """Put back the files of a job every target had already claimed.

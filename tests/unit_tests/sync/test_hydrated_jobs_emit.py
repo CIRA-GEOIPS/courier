@@ -17,7 +17,10 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import fakeredis
+import redis
 
+from courier.errors import StateSyncError
 from courier.interfaces.job_builders import JobBuilder
 from courier.types.datum import Datum, FrozenDatum
 from courier.types.job import Job, JobGroup
@@ -82,3 +85,67 @@ def test_a_job_complete_in_the_hash_is_emitted_on_start(
         sync.push_job_deletion.assert_any_call("grp", "stranded")
     finally:
         builder.stop()
+
+
+@pytest.mark.parametrize("failure", ["claim", "notification"])
+def test_ready_job_survives_sync_failure(
+    service: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Never delete an unpublished job during a sync failure."""
+    builder = JobBuilder(
+        service,
+        with_payload(
+            {
+                "targets": ["dp-1"],
+                "state_sync": {"kill_switch": True},
+            }
+        ),
+        identifier="jb-1",
+    )
+
+    group = _StubGroup()
+    builder.job_groups = [group]
+
+    sync = builder._sync
+    assert sync is not None
+
+    client = fakeredis.FakeRedis(decode_responses=True)
+    sync._client = client
+    sync.set_failure_callback(builder._on_sync_failure)
+
+    job = _AlwaysReadyJob("n", "stranded", {})
+    job.add_file(FrozenDatum(file=Path("/data/a.nc"), hostname="h"))
+
+    group.jobs[job.identifier] = job
+
+    hash_key = sync._hash_key(group.name)
+    client.hset(hash_key, job.identifier, str(job))
+
+    def confirm_publish(**kwargs: object) -> None:
+        # Recovery state must exist when the broker publish occurs.
+        assert client.hexists(hash_key, job.identifier)
+
+    service.emit.side_effect = confirm_publish
+
+    operation = "set" if failure == "claim" else "publish"
+
+    monkeypatch.setattr(
+        client,
+        operation,
+        MagicMock(side_effect=redis.ConnectionError("Redis unavailable")),
+    )
+
+    with pytest.raises(StateSyncError):
+        builder._emit_ready_jobs(group)
+
+    assert sync.sync_failed
+    assert builder._stop_event.is_set()
+
+    if failure == "claim":
+        service.emit.assert_not_called()
+        assert client.hexists(hash_key, job.identifier)
+    else:
+        service.emit.assert_called_once()
+        assert not client.hexists(hash_key, job.identifier)
