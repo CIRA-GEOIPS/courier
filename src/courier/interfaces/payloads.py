@@ -69,7 +69,7 @@ if TYPE_CHECKING:
 #: Top-level template names only a dispatcher can supply.  Pass one defers
 #: exactly these; a template may use them only as bare values.
 DISPATCHER_CONTEXT_NAMES: frozenset[str] = frozenset(
-    {"dispatcher", "script_path", "hostname", "output_dir"},
+    {"dispatcher", "script_path", "hostname", "output_dir", "payload_dir"},
 )
 
 _PARALLEL_REMOVED = (
@@ -278,7 +278,9 @@ _MARKER_START = "\x00" + _DEFER_PREFIX
 _NONCE_RE = re.compile(r"[0-9a-f]+")
 
 #: Dispatcher-only names whose values are strings, so no path step follows.
-_STRING_VALUED_NAMES = frozenset({"script_path", "hostname", "output_dir"})
+_STRING_VALUED_NAMES = frozenset(
+    {"script_path", "hostname", "output_dir", "payload_dir"}
+)
 
 #: How a dispatcher-only name may be written; ends every template-check error.
 _BARE_VALUES_ONLY = (
