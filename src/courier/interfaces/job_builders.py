@@ -18,6 +18,7 @@ from courier.errors import (
     FatalBrokerError,
     InvalidPluginConfigError,
     TransientBrokerError,
+    StateSyncError,
 )
 from courier.interfaces.discovery import (
     ENTRY_POINT_PREFIX,
@@ -295,6 +296,9 @@ class JobBuilder(ServicePlugin):
         """Start main thread, connecting to Redis first if sync is enabled."""
         if self._state == PluginRunState.RUNNING:
             return
+
+        self._stop_event.clear()
+        self._subscribed.clear()
         # Locks are populated whether or not state sync is configured: the
         # timeout reaper mutates the same groups from its own thread either
         # way. setdefault keeps a dict a subclass built in __init__, whose
@@ -303,6 +307,7 @@ class JobBuilder(ServicePlugin):
             self._group_locks.setdefault(group.name, threading.Lock())
         self._check_replication_safety()
         if self._sync is not None:
+            self._sync.set_failure_callback(self._on_sync_failure)
             self._sync.connect()  # raises StateSyncConnectionError if unreachable
             self._sync.set_merge_callback(self._emit_ready_jobs)
             self._sync.start(self.job_groups, self._group_locks)
@@ -312,9 +317,10 @@ class JobBuilder(ServicePlugin):
             # group, or for job.timeout to discard it. That state is reached
             # when a peer died between push_job_update and push_job_deletion.
             for group in self.job_groups:
+                self._raise_if_sync_failed()
                 self._emit_ready_jobs(group, reason="was complete in shared state")
-        self._stop_event.clear()
-        self._subscribed.clear()
+
+        self._raise_if_sync_failed()
         # daemon=True is a backstop only; stop() sets _stop_event and joins.
         self._main_thread = threading.Thread(
             target=self._run_handle_incoming_files,
@@ -341,9 +347,28 @@ class JobBuilder(ServicePlugin):
         even though nothing called ``stop()``; the state flag alone once
         reported such a builder healthy forever.
         """
+        if self._sync is not None and self._sync.sync_failed:
+            return False
         return self._state == PluginRunState.RUNNING and (
             self._main_thread is None or self._main_thread.is_alive()
         )
+
+    def _on_sync_failure(self) -> None:
+        """Request shutdown after a fatal state synchronization failure."""
+        self._stop_event.set()
+        self._logger.error("Fatal state synchronization failure; stopping job builder")
+
+    def _has_sync_failed(self) -> bool:
+        """Return whether state synchronization has failed."""
+        return self._sync is not None and self._sync.sync_failed
+
+    def _raise_if_sync_failed(self) -> None:
+        """Interrupt processing if state synchronization has failed."""
+        if self._has_sync_failed():
+            self._stop_event.set()
+            raise StateSyncError(
+                f"State synchronization failed for {self.identifier!r}"
+            )
 
     @property
     def accumulates(self) -> bool:
@@ -571,6 +596,7 @@ class JobBuilder(ServicePlugin):
             "job_builder.emit_one",
             attributes={ATTR_TARGET: target},
         ):
+            self._raise_if_sync_failed()
             emit_key = f"{job.identifier}::{target}"
             if self._sync is not None and not self._sync.try_claim_emit(
                 emit_key,
@@ -582,6 +608,7 @@ class JobBuilder(ServicePlugin):
                 )
                 return True
             queue_name = self._resolve_target(target)
+            self._raise_if_sync_failed()
             try:
                 self._publish_with_retry(queue_name, message)
             except TransientBrokerError as exc:
@@ -600,6 +627,7 @@ class JobBuilder(ServicePlugin):
                 failed.append((target, f"fatal:{exc!s}"))
                 if self._sync is not None:
                     self._sync.release_emit_claim(emit_key)
+                self._raise_if_sync_failed()
             else:
                 self._jobs_emitted.labels(
                     target=target,
@@ -640,6 +668,7 @@ class JobBuilder(ServicePlugin):
             base_delay=0.5,
         )
         def _do_publish() -> None:
+            self._raise_if_sync_failed()
             self.parent_service.emit(queue=queue_name, message=message)
 
         _do_publish()
@@ -682,7 +711,9 @@ class JobBuilder(ServicePlugin):
             stop_event=self._stop_event,
             on_subscribed=self._subscribed.set,
             subscriber=self.identifier,
+            abort_pending=self._has_sync_failed,
         ):
+            self._raise_if_sync_failed()
             start_time = time.time()
             file = self._parse_file_message(str(file_string))
             if file is None:
@@ -700,12 +731,14 @@ class JobBuilder(ServicePlugin):
                 self._files_received.labels(**self._metric_labels).inc()
                 self._logger.debug(f"Received file {file_string} from file queue")
                 self._dispatch_file(file)
+                self._raise_if_sync_failed()
                 self._file_processing_duration.labels(
                     **self._metric_labels,
                 ).observe(time.time() - start_time)
                 self._active_job_groups.labels(**self._metric_labels).set(
                     len(self.job_groups),
                 )
+        self._raise_if_sync_failed()
         if self._stop_event.is_set():
             self._logger.info("handle_incoming_files loop exited on shutdown")
         else:
@@ -762,6 +795,7 @@ class JobBuilder(ServicePlugin):
             "job_builder.process_job_group",
             attributes={ATTR_JOB_GROUP_NAME: job_group.name},
         ):
+            self._raise_if_sync_failed()
             added, ready, updates = self._add_file_locked(job_group, file)
             if added:
                 self._logger.debug(f"File added to job group {job_group.name}")
@@ -868,6 +902,7 @@ class JobBuilder(ServicePlugin):
         if self._sync is None:
             return
         for jid, job in updates.items():
+            self._raise_if_sync_failed()
             self._sync.push_job_update(group_name, jid, job)
 
     def _cleanup_old_jobs(self, job_group: JobGroup) -> None:
@@ -895,6 +930,7 @@ class JobBuilder(ServicePlugin):
         if self._sync is None:
             return
         for job_id in deletions:
+            self._raise_if_sync_failed()
             self._sync.push_job_deletion(group_name, job_id)
 
     def _emit_ready_jobs(
@@ -929,6 +965,7 @@ class JobBuilder(ServicePlugin):
             group.
         """
         with self._group_lock(job_group):
+            self._raise_if_sync_failed()
             ready = self._claim_ready_jobs(job_group)
         if not ready:
             return []
