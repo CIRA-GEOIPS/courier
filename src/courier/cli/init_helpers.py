@@ -124,13 +124,8 @@ def get_field_metadata(model: type[BaseModel]) -> list[dict[str, Any]]:
         required = field_info.is_required()
         default: Any = ...
 
-        resolved_schema = schema_properties.get(field_name, {})
-        extra = {}
-        if isinstance(field_info.json_schema_extra, dict):
-            extra = field_info.json_schema_extra
-
-        if "hidden" in resolved_schema:
-            extra["hidden"] = resolved_schema["hidden"]
+        extra = {} or field_info.json_schema_extra
+        extra["hidden"] = schema_properties.get(field_name, {}).get("hidden", False)
 
         if not required:
             # ``field_info.default`` is PydanticUndefined for a factory default,
