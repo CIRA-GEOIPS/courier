@@ -133,7 +133,7 @@ def get_field_metadata(model: type[BaseModel]) -> list[dict[str, Any]]:
             # literal string "PydanticUndefined"; ask pydantic to resolve it.
             # ``validated_data`` is the field *values* a factory taking data
             # receives -- none exist before prompting, so pass an empty dict.
-            if extra.get("hidden"):
+            if extra["hidden"]:
                 if field_info.default_factory is None:
                     default = field_info.get_default(
                         call_default_factory=False,
