@@ -279,7 +279,7 @@ _NONCE_RE = re.compile(r"[0-9a-f]+")
 
 #: Dispatcher-only names whose values are strings, so no path step follows.
 _STRING_VALUED_NAMES = frozenset(
-    {"script_path", "hostname", "output_dir", "payload_dir"}
+    {"script_path", "hostname", "output_dir", "payload_dir"},
 )
 
 #: How a dispatcher-only name may be written; ends every template-check error.
