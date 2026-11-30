@@ -13,8 +13,9 @@ from courier.plugins.dispatchers import slurm_dispatcher as slurm
 
 
 @pytest.fixture
-def dispatcher(tmp_path):
+def dispatcher(tmp_path, monkeypatch):
     """Use real lifecycle methods without starting a Courier service."""
+    monkeypatch.setattr(slurm, "DISPATCHER_SLURM_JOBS_PENDING", MagicMock())
     instance = MagicMock()
     instance.config = SimpleNamespace(
         wait_for_completion=False,
@@ -28,14 +29,18 @@ def dispatcher(tmp_path):
     instance._slot_semaphore = threading.Semaphore(1)
     instance._reads_script.side_effect = slurm.SlurmDispatcher._reads_script
     for name in (
-        "_release_rejected_script", "_schedule_payload_cleanup", "_await_job",
+        "_release_rejected_script",
+        "_schedule_payload_cleanup",
+        "_await_job",
         "_unfinished_log",
     ):
         method = getattr(slurm.SlurmDispatcher, name)
         getattr(instance, name).side_effect = method.__get__(instance)
     instance._output_paths.return_value = (tmp_path / "job.out", tmp_path / "job.err")
     instance._submit.return_value = slurm._Submission(
-        slurm._SlurmJobId("42", "cluster-a"), 0, "",
+        slurm._SlurmJobId("42", "cluster-a"),
+        0,
+        "",
     )
     return instance
 
@@ -43,6 +48,7 @@ def dispatcher(tmp_path):
 @pytest.mark.parametrize("prerequisites", [False, True])
 def test_materialized_prerequisites_flag(dispatcher, prerequisites):
     """Detect prerequisites before the script itself is written."""
+
     def materialize(_payload, directory):
         if prerequisites:
             (directory / "helper.txt").write_text("needed")
@@ -81,8 +87,16 @@ def test_materialized_prerequisites_flag(dispatcher, prerequisites):
     ],
 )
 def test_payload_lifecycle(
-    dispatcher, tmp_path, monkeypatch, wait, prerequisites, wrapped, state,
-    code, retained, scheduled,
+    dispatcher,
+    tmp_path,
+    monkeypatch,
+    wait,
+    prerequisites,
+    wrapped,
+    state,
+    code,
+    retained,
+    scheduled,
 ):
     """Keep the directory while a job can still read it."""
     directory = tmp_path / "payload with spaces 'quoted'"
@@ -90,17 +104,26 @@ def test_payload_lifecycle(
     script = directory / "job.sh"
     script.write_text("#!/bin/sh\n")
     env = slurm.SlurmSubmission(
-        command=["sbatch"], file=script, payload_dir=directory,
-        reads_script_at_run=wrapped, has_prerequisites=prerequisites,
+        command=["sbatch"],
+        file=script,
+        payload_dir=directory,
+        reads_script_at_run=wrapped,
+        has_prerequisites=prerequisites,
     )
     dispatcher.config.wait_for_completion = wait
     dispatcher._submit.return_value = slurm._Submission(
-        slurm._SlurmJobId("42", "cluster-a") if code == 0 else None, code, "",
+        slurm._SlurmJobId("42", "cluster-a") if code == 0 else None,
+        code,
+        "",
     )
     dispatcher._poll_status.return_value = slurm._SacctRecord(state, 0, 1.0)
-    executor = MagicMock(return_value=SimpleNamespace(
-        return_code=0, stdout="43;cluster-a\n", stderr="",
-    ))
+    executor = MagicMock(
+        return_value=SimpleNamespace(
+            return_code=0,
+            stdout="43;cluster-a\n",
+            stderr="",
+        )
+    )
     monkeypatch.setattr(slurm, "execute_shell_script", executor)
     job = SimpleNamespace(identifier="job-1", correlation_id="test")
     slurm.SlurmDispatcher._execute_job(dispatcher, job, MagicMock(), env)
@@ -119,14 +142,22 @@ def test_payload_lifecycle(
         executor.assert_not_called()
 
 
-def test_cleanup_submission_failure_retains_directory(dispatcher, tmp_path, monkeypatch):
+def test_cleanup_submission_failure_retains_directory(
+    dispatcher, tmp_path, monkeypatch
+):
     """An unsuccessful cleanup submission must not release queued job files."""
     env = slurm.SlurmSubmission(
-        command=["sbatch"], payload_dir=tmp_path, has_prerequisites=True,
+        command=["sbatch"],
+        payload_dir=tmp_path,
+        has_prerequisites=True,
     )
-    monkeypatch.setattr(slurm, "execute_shell_script", MagicMock(
-        return_value=SimpleNamespace(return_code=1, stdout="", stderr="rejected"),
-    ))
+    monkeypatch.setattr(
+        slurm,
+        "execute_shell_script",
+        MagicMock(
+            return_value=SimpleNamespace(return_code=1, stdout="", stderr="rejected"),
+        ),
+    )
     job = SimpleNamespace(identifier="job-1", correlation_id="test")
     slurm.SlurmDispatcher._execute_job(dispatcher, job, MagicMock(), env)
     assert env.keep_file
