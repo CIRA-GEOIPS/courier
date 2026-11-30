@@ -333,7 +333,8 @@ def _prompt_list_items(
                 else str(item_type).replace("typing.", "")
             )
             item = _coerce_value(answer, type_hint)
-            if item is ...:
+            item = _coerce_value(answer, type_hint)
+            if item is ... or (type_hint in ("int", "float") and isinstance(item, str)):
                 console.print(f"{pad}  [yellow]Invalid item; try again.[/yellow]")
                 continue
 
