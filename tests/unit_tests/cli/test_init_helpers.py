@@ -185,13 +185,20 @@ class TestGetPluginDescription:
 class TestGetNestedModel:
     """Tests for get_nested_model()."""
 
-    class TestNest(BaseModel):
-        class TestTestNest(BaseModel):
+    class _Nest(BaseModel):
+        class _InnerNest(BaseModel):
             hey: str
 
-        nest_test: TestTestNest
+        nest_test: _InnerNest
 
-    assert get_nested_model(TestNest) is TestNest
-    assert get_nested_model(TestNest | None) is TestNest
-    assert get_nested_model(str) is None
-    assert get_nested_model(list[TestNest]) is None
+    def test_a_model_is_returned_as_is(self):
+        assert get_nested_model(self._Nest) is self._Nest
+
+    def test_an_optional_model_is_unwrapped(self):
+        assert get_nested_model(self._Nest | None) is self._Nest
+
+    def test_a_scalar_is_not_a_model(self):
+        assert get_nested_model(str) is None
+
+    def test_a_list_of_models_is_not_a_model(self):
+        assert get_nested_model(list[self._Nest]) is None
