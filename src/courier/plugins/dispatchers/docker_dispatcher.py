@@ -148,23 +148,28 @@ class DockerDispatcher(Dispatcher):
 
     def initialize_environment(self, job: Job, payload: Payload) -> ExecutionPayload:
         """Initialize the docker command to run and mount the temporary script."""
-        # gracefully set the jobs to be valid in the container's environment
         payload_dir = Path(tempfile.mkdtemp(prefix="courier-")).resolve()
         try:
-            self._materialize_prerequisite_files(payload, payload_dir)
+            mount_dir = payload_dir / "script"
+            mount_dir.mkdir(mode=0o700)
+            self._materialize_prerequisite_files(payload, mount_dir)
             docker_payload_dir = Path(self._mount_point) / "script"
             script_path, context = self._materialize_script(
                 job,
                 payload,
-                directory=payload_dir,
+                directory=mount_dir,
                 runtime_directory=docker_payload_dir,
             )
+            for path in mount_dir.iterdir():
+                mode = path.stat().st_mode & 0o777
+                path.chmod(mode | 0o444 | (0o111 if mode & 0o111 else 0))
+            mount_dir.chmod(0o755)
             docker_script_path = (
                 docker_payload_dir / script_path.name
                 if script_path is not None
                 else None
             )
-            docker_mount_str = f"{payload_dir}:{docker_payload_dir}"
+            docker_mount_str = f"{mount_dir}:{docker_payload_dir}"
             job_volumes = [
                 f"{Path(f.file).absolute()}:{Path(f.file).absolute()}:ro"
                 for f in job.files

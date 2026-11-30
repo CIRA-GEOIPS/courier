@@ -1,5 +1,9 @@
 """All testing for the docker dispatcher plugin."""
 
+import os
+import shutil
+import stat
+import subprocess
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, ANY, patch
@@ -221,28 +225,52 @@ class TestDispatcherFunctionality:
             ANY,
         ]
 
+    @pytest.mark.parametrize("different_uid", [False, True], ids=["same", "different"])
+    @pytest.mark.parametrize("run_container", [False, True], ids=["unit", "docker"])
     def test_initialize_environment_with_preliminary_file(
-        self, docker_client, _job, tmp_path: Path
+        self,
+        docker_client,
+        _job,
+        tmp_path: Path,
+        different_uid: bool,
+        run_container: bool,
     ) -> None:
+        if run_container:
+            if shutil.which("docker") is None:
+                pytest.skip("Docker CLI is unavailable")
+            image = subprocess.run(
+                ["docker", "image", "inspect", "alpine:latest"],
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
+            if image.returncode != 0:
+                pytest.skip("Docker daemon or local alpine:latest is unavailable")
         docker_client.images.list.return_value = [object()]
+        uid = os.getuid() + int(different_uid)
+        user = f"{uid}:{os.getgid() + int(different_uid)}"
 
         service = Service()
         config = {
             "image": "alpine",
+            "docker_args": ["--rm", "--user", user],
         }
         id = "dummy-dispatcher"
 
         helper = tmp_path / "helper.py"
-        helper.write_text("print('hi')")
+        helper.write_text("hi\n")
+        helper.chmod(0o600)
+        script = "cat /courier/script/helper.py"
 
         plugin = DockerDispatcher(service, config, id)
         payload = ShellPayload(
             service=service,
-            config={"script": "echo 'hi'", "prerequisite_files": [str(helper)]},
+            config={"script": script, "prerequisite_files": [str(helper)]},
             identifier="dummy-payload",
         )
 
         job = _job
+        job.files = []
         job.payload = PayloadSpec(
             name=payload.name,
             identifier=id,
@@ -250,26 +278,41 @@ class TestDispatcherFunctionality:
                 mode="json",
                 exclude={"script"},
             ),
-            script="echo 'hi'",
+            script=script,
             suffix=payload.file_suffix,
             defer_nonce="",
         )
 
-        payload = plugin.initialize_environment(job, payload)
-
-        assert payload is not None
-        assert isinstance(payload, ExecutionPayload)
-        assert payload.command == [
-            "docker",
-            "run",
-            "-v",
-            f"{payload.payload_dir}:{Path("/courier/script")}",
-            "-v",
-            "/data/a.nc:/data/a.nc:ro",
-            "alpine:latest",
-            "sh",
-            ANY,
-        ]
+        env = plugin.initialize_environment(job, payload)
+        assert isinstance(env, ExecutionPayload)
+        assert env.payload_dir is not None
+        assert env.file is not None
+        try:
+            mount_dir = env.payload_dir / "script"
+            assert stat.S_IMODE(env.payload_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(mount_dir.stat().st_mode) == 0o755
+            assert env.file.parent == mount_dir
+            assert stat.S_IMODE(env.file.stat().st_mode) == 0o755
+            copied_mode = stat.S_IMODE((mount_dir / helper.name).stat().st_mode)
+            assert copied_mode == 0o644
+            assert stat.S_IMODE(helper.stat().st_mode) == 0o600
+            assert env.command == [
+                "docker", "run", "--rm", "--user", user,
+                "-v", f"{mount_dir}:/courier/script",
+                "alpine:latest", "sh", f"/courier/script/{env.file.name}",
+            ]
+            if run_container:
+                result = subprocess.run(
+                    env.command,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert result.stdout.strip() == "hi"
+        finally:
+            plugin._discard_payload_dir(env.payload_dir)
+        assert not env.payload_dir.exists()
 
     def test_validate_payload_toolchain(self, docker_client):
         """The docker dispatcher should prepend `docker run {container} to the toolchain validation.`"""
