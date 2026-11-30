@@ -197,8 +197,6 @@ class _EmitOutcome(enum.Enum):
     FAILED = "failed"
     #: Every target was already claimed by a peer; the files go back.
     UNCLAIMED = "unclaimed"
-    #: Existing publication is incomplete or unconfirmed.
-    RECOVERY_PENDING = "recovery_pending"
 
 
 class JobBuilder(ServicePlugin):
