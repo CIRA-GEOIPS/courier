@@ -17,8 +17,8 @@ from courier.errors import (
     CourierError,
     FatalBrokerError,
     InvalidPluginConfigError,
-    TransientBrokerError,
     StateSyncError,
+    TransientBrokerError,
 )
 from courier.interfaces.discovery import (
     ENTRY_POINT_PREFIX,
@@ -367,7 +367,7 @@ class JobBuilder(ServicePlugin):
         if self._has_sync_failed():
             self._stop_event.set()
             raise StateSyncError(
-                f"State synchronization failed for {self.identifier!r}"
+                f"State synchronization failed for {self.identifier!r}",
             )
 
     @property

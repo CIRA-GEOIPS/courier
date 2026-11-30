@@ -414,7 +414,7 @@ class Service:
             abort_pending=abort_pending,
         )
 
-    def _consume(
+    def _consume(  # noqa: PLR0913, PLR0917
         self,
         declare: Callable[[Any], Any],
         queue_name: str,
@@ -548,7 +548,8 @@ class Service:
                     yield body, parent_ctx
                     if abort_pending is not None and abort_pending():
                         self._logger.warning(
-                            "Aborting pending message from %r; returning it to the queue",
+                            "Aborting pending message from %r; "
+                            "returning it to the queue",
                             queue_name,
                         )
                         try:

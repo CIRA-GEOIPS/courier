@@ -456,7 +456,7 @@ class JobBuilderStateSync:
             error_message = f"Redis error claiming emit for {job_id!r}"
 
             if self._config.kill_switch:
-                self._logger.error(f"{error_message}: {exc}")
+                self._logger.exception(f"{error_message}")
                 self._signal_failure()
                 raise StateSyncError(error_message) from exc
 
@@ -634,8 +634,8 @@ class JobBuilderStateSync:
                 continue
             try:
                 self._handle_message(message)
-            except StateSyncError as exc:
-                self._logger.error(f"Fatal state synchronization failure: {exc}")
+            except StateSyncError:
+                self._logger.exception("Fatal state synchronization failure")
                 self._signal_failure()
                 break
         self._logger.debug("Subscriber loop exited")
